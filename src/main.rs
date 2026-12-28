@@ -9,6 +9,8 @@
 #![warn(clippy::unnecessary_to_owned)]
 
 fn main() -> anyhow::Result<()> {
+    // An iPad has its own, see `ios.rs`.
+    #[cfg(not(target_os = "ios"))]
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     esound_rs::run()
 }

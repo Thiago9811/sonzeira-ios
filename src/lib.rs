@@ -25,6 +25,8 @@ pub mod engine;
 pub mod http;
 pub mod http3;
 pub mod icons;
+#[cfg(target_os = "ios")]
+mod ios;
 pub mod language;
 pub mod lyrics;
 pub mod media_session;
@@ -40,7 +42,7 @@ pub mod theme;
 mod tray;
 pub mod tunnel;
 pub mod updater;
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(windows, target_os = "android", target_os = "ios"))]
 mod window;
 pub mod youtube;
 
@@ -83,8 +85,18 @@ pub fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run the app on an iPhone or iPad. iOS never lets this return.
+#[cfg(target_os = "ios")]
+pub fn run() -> anyhow::Result<()> {
+    if let Err(error) = ios::prepare() {
+        log::error!("prepare the app: {error:#}");
+    }
+    language::speak(None);
+    window::run(window(), |ctx| EsoundApp::new(ctx, &theme::icon()))
+}
+
 /// Run the app on other computers, where eframe opens the window.
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 pub fn run() -> anyhow::Result<()> {
     use std::sync::Arc;
     let icon = Arc::new(theme::icon());

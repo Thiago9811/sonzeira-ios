@@ -73,19 +73,28 @@ base64 = "0.23"
 # ---- Desktop-only: audio output, certificates checked by the system, env logger
 [target.'cfg(not(target_os = "android"))'.dependencies]
 cpal = "0.18"
-rustls-platform-verifier = "0.7"
 # Without regular expressions, which only its filter could use.
 env_logger = { version = "0.11.13", default-features = false, features = ["auto-color", "humantime"] }
 
+# ---- Computers know whom to trust. The system of a phone needs Java for that, or
+#      is too old.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rustls-platform-verifier = "0.7"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+# Bundled Mozilla CA roots: avoids rustls-platform-verifier, which needs JNI/Java
+# classes a pure-NativeActivity APK doesn't ship.
+webpki-roots = "1"
+
 # ---- On other computers, eframe opens the window and draws it with OpenGL.
-[target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
+[target.'cfg(not(any(windows, target_os = "android", target_os = "ios")))'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit", "clipboard", "glow", "links", "system_fonts", "wayland", "x11",
 ] }
 
-# ---- The window on Windows and Android (src/window.rs). Accesskit and Android's
+# ---- The window on Windows, Android and iOS (src/window.rs). Accesskit and Android's
 #      NativeActivity exclude each other.
-[target.'cfg(any(windows, target_os = "android"))'.dependencies]
+[target.'cfg(any(windows, target_os = "android", target_os = "ios"))'.dependencies]
 egui_system_font_provider = { version = "0.38.1", default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
@@ -102,12 +111,17 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# ---- iOS-only: what connects OpenGL ES, the speaker and the log with the system
+#      (src/window/eagl.rs and src/ios.rs)
+[target.'cfg(target_os = "ios")'.dependencies]
+egui-winit = { version = "0.38.1", default-features = false, features = ["links"] }
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
 # ---- Android-only: NativeActivity glue, Oboe for
 #      audio (no cpal).
 [target.'cfg(target_os = "android")'.dependencies]
-# Bundled Mozilla CA roots: avoids rustls-platform-verifier, which needs JNI/Java
-# classes a pure-NativeActivity APK doesn't ship.
-webpki-roots = "1"
 egui-winit = { version = "0.38.1", default-features = false, features = ["android-native-activity", "links"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 # Without regular expressions, like env_logger.

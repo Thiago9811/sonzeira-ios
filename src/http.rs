@@ -52,14 +52,15 @@ pub(crate) fn tls() -> Result<ClientConfig> {
     let builder = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()?;
 
-    // The system verifier needs Java classes that the APK does not ship.
-    #[cfg(target_os = "android")]
+    // The system verifier needs Java classes that the APK does not ship. That of
+    // iOS 12 knows no newer authorities.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder.with_root_certificates(roots)
     };
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(builder)?;
 
     Ok(builder.with_no_client_auth())

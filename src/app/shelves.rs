@@ -434,14 +434,15 @@ impl EsoundApp {
         let offset = output.state.clamped_offset().x;
         let view = space.width();
         let end = count as f32 * stride - GAP - view;
-        let steps = (end > 1.0 && !cfg!(target_os = "android")).then(|| {
-            let whole_until = ((offset + view + GAP + 0.5) / stride).floor();
-            let whole_from = ((offset - 0.5) / stride).ceil();
-            let next = (whole_until * stride).max(offset + stride).min(end);
-            let first = ((whole_from * stride - GAP - view - 0.5) / stride).ceil();
-            let previous = (first * stride).min(offset - stride).max(0.0);
-            [previous - offset, next - offset]
-        });
+        let steps =
+            (end > 1.0 && !cfg!(any(target_os = "android", target_os = "ios"))).then(|| {
+                let whole_until = ((offset + view + GAP + 0.5) / stride).floor();
+                let whole_from = ((offset - 0.5) / stride).ceil();
+                let next = (whole_until * stride).max(offset + stride).min(end);
+                let first = ((whole_from * stride - GAP - view - 0.5) / stride).ceil();
+                let previous = (first * stride).min(offset - stride).max(0.0);
+                [previous - offset, next - offset]
+            });
         let tapped = Self::shelf_header(ui, header, title, more, steps);
         if let Some(distance) = tapped.step {
             ui.data_mut(|data| data.insert_temp(step, distance));

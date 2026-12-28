@@ -25,7 +25,7 @@ use tokio::runtime::Handle;
 
 /// Until the listener chooses another one. The phone's volume keys are the only
 /// control on its screen.
-const VOLUME: f32 = if cfg!(target_os = "android") {
+const VOLUME: f32 = if cfg!(any(target_os = "android", target_os = "ios")) {
     1.0
 } else {
     0.8

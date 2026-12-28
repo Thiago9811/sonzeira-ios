@@ -1,4 +1,4 @@
-//! Audio output through cpal, for Windows, macOS and Linux.
+//! Audio output through cpal, for Windows, macOS, Linux and iOS.
 
 use crate::audio::Frame;
 use anyhow::{Context, Result, bail, ensure};
@@ -35,6 +35,11 @@ fn config(device: &Device, rate: u32) -> Result<SupportedStreamConfig> {
 
 /// The rate to decode audio of another rate to.
 pub fn rate(audio: u32) -> u32 {
+    // The speaker may have another rate after this, and it comes before `open`.
+    #[cfg(target_os = "ios")]
+    if let Err(error) = crate::ios::take_the_speaker() {
+        log::warn!("{error:#}");
+    }
     let config = device().and_then(|device| config(&device, audio));
     config.map_or(audio, |config| config.sample_rate())
 }

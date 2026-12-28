@@ -359,7 +359,10 @@ pub struct EsoundApp {
 
     icon: Arc<Brush>,
     /// Goes away with its last handle.
-    #[cfg_attr(not(any(windows, target_os = "android")), expect(dead_code))]
+    #[cfg_attr(
+        not(any(windows, target_os = "android", target_os = "ios")),
+        expect(dead_code)
+    )]
     icon_texture: egui::TextureHandle,
     covers: Covers,
     /// Nobody looks, and there are only the files of the covers.
@@ -3045,7 +3048,12 @@ fn insets(ctx: &egui::Context) -> egui::Margin {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "ios")]
+fn insets(_ctx: &egui::Context) -> egui::Margin {
+    crate::window::edges()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn insets(_ctx: &egui::Context) -> egui::Margin {
     egui::Margin::ZERO
 }
@@ -3082,7 +3090,7 @@ fn modal<R>(
 
 // --- what the window calls --------------------------------------------
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
 impl eframe::App for EsoundApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         self.before(ctx, input);
@@ -3168,14 +3176,14 @@ impl EsoundApp {
     /// Whether pictures have gone that the graphics card still holds. Without
     /// more frames, it does so until it is told to give them back. This is only
     /// true once.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(crate) fn has_let_go(&mut self) -> bool {
         std::mem::take(&mut self.unfinished)
     }
 
     /// The graphics card has none of the pictures any more, as after an update of
     /// its driver, or when the app comes back on a phone.
-    #[cfg(any(windows, target_os = "android"))]
+    #[cfg(any(windows, target_os = "android", target_os = "ios"))]
     pub(crate) fn start_afresh(&mut self, ctx: &egui::Context) {
         (self.icon_texture, self.icon) = load_icon(ctx, &theme::icon());
         self.put_away(ctx);

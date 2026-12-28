@@ -1,8 +1,9 @@
 //! Draws what egui wants to have on the screen, with OpenGL ES.
 //!
-//! Every phone has that, while one in eleven had no Vulkan in November 2025.
-//! Both libraries are a part of Android, and nothing has to be looked up in them
-//! by name.
+//! Every phone has that, while one in eleven had no Vulkan in November 2025, and
+//! old iPads know little of Metal. The library is a part of the system, and
+//! nothing has to be looked up in it by name. How a picture gets from there to
+//! the window is in `egl.rs` for Android, and in `eagl.rs` for iOS.
 //!
 //! Nothing is here twice: a picture is only on the graphics card, and each list
 //! of a frame goes there in one piece. Those cards take much longer when a list
@@ -12,13 +13,19 @@ use super::frame::Frame;
 use anyhow::{Context as _, Result, bail};
 use egui::epaint::{ImageDelta, Vertex};
 use egui::{ImageData, TextureId};
+use screen::Screen;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::mem::offset_of;
-use std::ptr::{null, null_mut};
 use system::*;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+
+#[cfg(target_os = "ios")]
+#[path = "eagl.rs"]
+mod screen;
+#[cfg(target_os = "android")]
+#[path = "egl.rs"]
+mod screen;
 
 const SHADERS: &str = include_str!("draw.glsl");
 /// The same in both versions of the language. Phones that only know the old one
@@ -34,9 +41,8 @@ const NEW: [&str; 2] = [
 ];
 
 pub struct Painter {
-    display: Handle,
-    context: Handle,
-    screen: Handle,
+    /// Everything on the card goes with it.
+    screen: Screen,
     /// Where the shader has the size of the window.
     scale: c_int,
     largest: usize,
@@ -45,33 +51,15 @@ pub struct Painter {
 
 impl Painter {
     pub fn new(window: &Window) -> Result<Self> {
-        let RawWindowHandle::AndroidNdk(window) = window.window_handle()?.as_raw() else {
-            bail!("no window of Android");
+        let mut painter = Self {
+            screen: Screen::new(window)?,
+            scale: 0,
+            largest: 0,
+            pictures: HashMap::new(),
         };
-        let window = window.a_native_window.as_ptr();
-        // SAFETY: Android keeps the window until this is dropped, see
-        // `suspended`, and every list ends as it should.
-        unsafe {
-            let display = eglGetDisplay(null_mut());
-            done(eglInitialize(display, null_mut(), null_mut())).context("find the card")?;
-            let mut painter = Self {
-                display,
-                context: null_mut(),
-                screen: null_mut(),
-                scale: 0,
-                largest: 0,
-                pictures: HashMap::new(),
-            };
-            let format = plainest(display)?;
-            let version = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-            painter.context = eglCreateContext(display, format, null_mut(), version.as_ptr());
-            painter.screen = eglCreateWindowSurface(display, format, window, null());
-            let (screen, context) = (painter.screen, painter.context);
-            done(eglMakeCurrent(display, screen, screen, context))
-                .context("open the window for drawing")?;
-            painter.prepare()?;
-            Ok(painter)
-        }
+        // SAFETY: the screen has made its context the current one.
+        unsafe { painter.prepare()? };
+        Ok(painter)
     }
 
     /// Whatever is the same in every frame.
@@ -141,6 +129,8 @@ impl Painter {
     }
 
     pub fn draw(&mut self, background: [f32; 4], frame: &Frame) -> Result<()> {
+        #[cfg(target_os = "ios")]
+        self.screen.fit(frame.size)?;
         let [red, green, blue, alpha] = background;
         let [width, height] = frame.size.map(|side| side as c_int);
         let [x, y] = frame.scale();
@@ -179,8 +169,7 @@ impl Painter {
     /// Have what was drawn on the screen with its next picture. An error means
     /// that the card is gone, with all that it had.
     pub fn show(&mut self) -> Result<()> {
-        // SAFETY: the frame is complete.
-        done(unsafe { eglSwapBuffers(self.display, self.screen) }).context("show a frame")
+        self.screen.show()
     }
 
     pub fn let_go(&mut self, id: TextureId) {
@@ -258,146 +247,9 @@ impl Painter {
     }
 }
 
-impl Drop for Painter {
-    /// Everything on the card goes with the context, and what the driver keeps
-    /// for itself as well.
-    fn drop(&mut self) {
-        // SAFETY: nothing is drawn after this.
-        unsafe {
-            eglMakeCurrent(self.display, null_mut(), null_mut(), null_mut());
-            eglDestroySurface(self.display, self.screen);
-            eglDestroyContext(self.display, self.context);
-            eglTerminate(self.display);
-            eglReleaseThread();
-        }
-    }
-}
-
-/// The least that can hold a picture with eight bits for each color. Asked for
-/// that, Android names those with more of them first.
-unsafe fn plainest(display: Handle) -> Result<Handle> {
-    let wanted = [
-        EGL_SURFACE_TYPE,
-        EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE,
-        EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE,
-        8,
-        EGL_GREEN_SIZE,
-        8,
-        EGL_BLUE_SIZE,
-        8,
-        EGL_NONE,
-    ];
-    // SAFETY: the list ends as it should, and has room for as many as it says.
-    let formats = unsafe {
-        let mut count = 0;
-        done(eglChooseConfig(
-            display,
-            wanted.as_ptr(),
-            null_mut(),
-            0,
-            &mut count,
-        ))?;
-        let mut formats = vec![null_mut(); count as usize];
-        let room = formats.as_mut_ptr();
-        done(eglChooseConfig(
-            display,
-            wanted.as_ptr(),
-            room,
-            count,
-            &mut count,
-        ))?;
-        formats
-    };
-    let has = |format, what| {
-        let mut has = 0;
-        // SAFETY: the format is one of those.
-        unsafe { eglGetConfigAttrib(display, format, what, &mut has) };
-        has
-    };
-    let plain = formats.into_iter().min_by_key(|format| {
-        let is_slow = has(*format, EGL_CONFIG_CAVEAT) != EGL_NONE;
-        let colors = [EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE];
-        let more = [EGL_DEPTH_SIZE, EGL_STENCIL_SIZE, EGL_SAMPLES];
-        let bits = colors.iter().chain(&more).map(|what| has(*format, *what));
-        (is_slow, bits.sum::<c_int>())
-    });
-    plain.context("no picture has the colors")
-}
-
-/// What Android says after each step.
-fn done(answer: c_uint) -> Result<()> {
-    if answer == 0 {
-        // SAFETY: this only reads a number.
-        bail!("EGL says {:#x}", unsafe { eglGetError() });
-    }
-    Ok(())
-}
-
-/// What is used here of the two libraries, as their headers in the NDK have it.
+/// What is used here of the library, as its headers have it.
 mod system {
     use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void};
-
-    pub type Handle = *mut c_void;
-
-    pub const EGL_ALPHA_SIZE: c_int = 0x3021;
-    pub const EGL_BLUE_SIZE: c_int = 0x3022;
-    pub const EGL_GREEN_SIZE: c_int = 0x3023;
-    pub const EGL_RED_SIZE: c_int = 0x3024;
-    pub const EGL_DEPTH_SIZE: c_int = 0x3025;
-    pub const EGL_STENCIL_SIZE: c_int = 0x3026;
-    pub const EGL_CONFIG_CAVEAT: c_int = 0x3027;
-    pub const EGL_SAMPLES: c_int = 0x3031;
-    pub const EGL_SURFACE_TYPE: c_int = 0x3033;
-    pub const EGL_NONE: c_int = 0x3038;
-    pub const EGL_RENDERABLE_TYPE: c_int = 0x3040;
-    pub const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
-    pub const EGL_WINDOW_BIT: c_int = 0x0004;
-    pub const EGL_OPENGL_ES2_BIT: c_int = 0x0004;
-
-    #[link(name = "EGL")]
-    unsafe extern "C" {
-        pub fn eglGetError() -> c_int;
-        pub fn eglGetDisplay(id: *mut c_void) -> Handle;
-        pub fn eglInitialize(display: Handle, major: *mut c_int, minor: *mut c_int) -> c_uint;
-        pub fn eglTerminate(display: Handle) -> c_uint;
-        pub fn eglReleaseThread() -> c_uint;
-        pub fn eglChooseConfig(
-            display: Handle,
-            wanted: *const c_int,
-            configs: *mut Handle,
-            room: c_int,
-            count: *mut c_int,
-        ) -> c_uint;
-        pub fn eglGetConfigAttrib(
-            display: Handle,
-            config: Handle,
-            what: c_int,
-            value: *mut c_int,
-        ) -> c_uint;
-        pub fn eglCreateContext(
-            display: Handle,
-            config: Handle,
-            share: Handle,
-            wanted: *const c_int,
-        ) -> Handle;
-        pub fn eglDestroyContext(display: Handle, context: Handle) -> c_uint;
-        pub fn eglCreateWindowSurface(
-            display: Handle,
-            config: Handle,
-            window: *mut c_void,
-            wanted: *const c_int,
-        ) -> Handle;
-        pub fn eglDestroySurface(display: Handle, surface: Handle) -> c_uint;
-        pub fn eglMakeCurrent(
-            display: Handle,
-            draw: Handle,
-            read: Handle,
-            context: Handle,
-        ) -> c_uint;
-        pub fn eglSwapBuffers(display: Handle, surface: Handle) -> c_uint;
-    }
 
     pub const GL_ONE: c_uint = 1;
     pub const GL_TRIANGLES: c_uint = 0x0004;
@@ -427,7 +279,18 @@ mod system {
     pub const GL_VERTEX_SHADER: c_uint = 0x8b31;
     pub const GL_LINK_STATUS: c_uint = 0x8b82;
 
-    #[link(name = "GLESv2")]
+    // Android's windows bring what these are about.
+    #[cfg(target_os = "ios")]
+    pub const GL_COLOR_ATTACHMENT0: c_uint = 0x8ce0;
+    #[cfg(target_os = "ios")]
+    pub const GL_FRAMEBUFFER_COMPLETE: c_uint = 0x8cd5;
+    #[cfg(target_os = "ios")]
+    pub const GL_FRAMEBUFFER: c_uint = 0x8d40;
+    #[cfg(target_os = "ios")]
+    pub const GL_RENDERBUFFER: c_uint = 0x8d41;
+
+    #[cfg_attr(target_os = "android", link(name = "GLESv2"))]
+    #[cfg_attr(target_os = "ios", link(name = "OpenGLES", kind = "framework"))]
     unsafe extern "C" {
         pub fn glGetString(what: c_uint) -> *const c_char;
         pub fn glGetIntegerv(what: c_uint, value: *mut c_int);
@@ -499,5 +362,20 @@ mod system {
         pub fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32);
         pub fn glClear(what: c_uint);
         pub fn glDrawElements(shape: c_uint, count: c_int, kind: c_uint, offset: *const c_void);
+
+        #[cfg(target_os = "ios")]
+        pub fn glGenFramebuffers(count: c_int, frames: *mut c_uint);
+        #[cfg(target_os = "ios")]
+        pub fn glBindFramebuffer(kind: c_uint, frame: c_uint);
+        #[cfg(target_os = "ios")]
+        pub fn glGenRenderbuffers(count: c_int, pictures: *mut c_uint);
+        #[cfg(target_os = "ios")]
+        pub fn glBindRenderbuffer(kind: c_uint, picture: c_uint);
+        #[cfg(target_os = "ios")]
+        pub fn glFramebufferRenderbuffer(kind: c_uint, place: c_uint, has: c_uint, picture: c_uint);
+        #[cfg(target_os = "ios")]
+        pub fn glCheckFramebufferStatus(kind: c_uint) -> c_uint;
+        #[cfg(target_os = "ios")]
+        pub fn glFinish();
     }
 }

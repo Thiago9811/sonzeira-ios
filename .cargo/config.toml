@@ -15,6 +15,12 @@ rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 [target.x86_64-linux-android]
 rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 
+# The bindings to iOS name frameworks that iOS 12 does not have, and it would not
+# start the app. Nothing in them is used, so the linker leaves them out. The
+# room is for `scripts/build-ios.sh`, which has to change the name of another one.
+[target.aarch64-apple-ios]
+rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs", "-C", "link-arg=-Wl,-headerpad_max_install_names"]
+
 # cmake-rs checks the target-specific toolchain before the global one.
 # Keep MSVC flags out of the Android NDK build.
 [env]

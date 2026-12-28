@@ -1,5 +1,5 @@
-//! The window on Windows and Android, each drawn with what the system has for
-//! that: Direct3D 11, or OpenGL ES.
+//! The window on Windows, Android and iOS, each drawn with what the system has
+//! for that: Direct3D 11, or OpenGL ES.
 //!
 //! eframe does this elsewhere, with OpenGL. On Windows, the driver for that
 //! takes much more memory and keeps some for every thread of the app, and
@@ -13,7 +13,7 @@
 #[cfg(windows)]
 mod direct3d;
 mod frame;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 mod opengl;
 
 use crate::app::EsoundApp;
@@ -32,7 +32,7 @@ use egui_system_font_provider::SystemFontProvider;
 use egui_winit::accesskit_winit;
 use egui_winit::{ActionRequested, State};
 use frame::Frame;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use opengl::Painter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,10 +45,23 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 #[cfg(target_os = "android")]
 use winit::platform::android::EventLoopBuilderExtAndroid as _;
+#[cfg(target_os = "ios")]
+use winit::platform::ios::{StatusBarStyle, WindowExtIOS as _};
 use winit::window::{Window, WindowId};
 
 /// The least time between two rounds of the logic while nobody looks.
 const OUT_OF_SIGHT: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static EDGES: std::cell::Cell<egui::Margin> = const { std::cell::Cell::new(egui::Margin::ZERO) };
+}
+
+/// What the bars of iOS cover at each side, in points.
+#[cfg(target_os = "ios")]
+pub fn edges() -> egui::Margin {
+    EDGES.get()
+}
 
 enum News {
     /// egui wants to draw again at this time. The number is that of the last
@@ -101,7 +114,7 @@ struct Runner<F> {
 struct Shown {
     app: EsoundApp,
     ctx: Context,
-    /// Only missing while the graphics card is opened again, and on Android as
+    /// Only missing while the graphics card is opened again, and on a phone as
     /// long as there is no window.
     painter: Option<Painter>,
     state: State,
@@ -135,6 +148,15 @@ impl<F: FnOnce(&Context) -> EsoundApp> Runner<F> {
         let window = egui_winit::create_window(&ctx, events, &builder)?;
         #[cfg(windows)]
         tray::set_icons(direct3d::name(&window)?.0);
+        #[cfg(target_os = "ios")]
+        {
+            // Otherwise it may only have a quarter of the pixels.
+            if let Some(screen) = window.current_monitor() {
+                window.set_scale_factor(screen.scale_factor());
+            }
+            // The clock is on the dark page.
+            window.set_preferred_status_bar_style(StatusBarStyle::LightContent);
+        }
         let painter = Painter::new(&window)?;
         let state = State::new(
             ctx.clone(),
@@ -208,7 +230,15 @@ impl<F: FnOnce(&Context) -> EsoundApp> ApplicationHandler<News> for Runner<F> {
                 shown.frame(events)
             });
         }
+        // Here it has only been behind something else, or `follow` has it back.
+        #[cfg(target_os = "ios")]
+        if self.shown.is_some() {
+            return self.with(events, |shown| shown.frame(events));
+        }
         self.result = self.start(events);
+        if let Err(error) = &self.result {
+            log::error!("open the window: {error:#}");
+        }
         if self.result.is_err() {
             events.exit();
         }
@@ -323,7 +353,16 @@ impl Shown {
     fn follow(&mut self, events: &ActiveEventLoop, event: &WindowEvent) -> Result<()> {
         match event {
             WindowEvent::RedrawRequested => return self.frame(events),
-            WindowEvent::Occluded(occluded) => self.info.occluded = Some(*occluded),
+            WindowEvent::Occluded(occluded) => {
+                self.info.occluded = Some(*occluded);
+                // iOS ends an app that draws in the background.
+                #[cfg(target_os = "ios")]
+                if *occluded {
+                    self.put_away();
+                } else {
+                    self.open_card()?;
+                }
+            }
             #[cfg(target_os = "android")]
             WindowEvent::KeyboardInput { event, .. } => crate::media_session::press(event),
             WindowEvent::CloseRequested => {
@@ -332,10 +371,13 @@ impl Shown {
             }
             _ => {}
         }
+        #[cfg(target_os = "ios")]
+        let answer = self.tell(event);
+        #[cfg(not(target_os = "ios"))]
         let answer = self.state.on_window_event(&self.window, event);
         if let WindowEvent::Resized(_) = event {
             // Another size may be on its way. A minimized window has none.
-            let size = self.window.inner_size();
+            let size = self.size();
             if size.width > 0 && size.height > 0 {
                 // Whoever drags the edge wants to see it now.
                 return self.frame(events);
@@ -345,6 +387,57 @@ impl Shown {
             self.next = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// How large the window is, in pixels.
+    fn size(&self) -> winit::dpi::PhysicalSize<u32> {
+        // On iOS, the other one is without what the bars cover.
+        if cfg!(target_os = "ios") {
+            self.window.outer_size()
+        } else {
+            self.window.inner_size()
+        }
+    }
+
+    /// Tell egui about it, but keep `egui_winit` out of where it would ask for the
+    /// scenes of the app. They came with iOS 13, and the app would end.
+    #[cfg(target_os = "ios")]
+    fn tell(&mut self, event: &WindowEvent) -> egui_winit::EventResponse {
+        match event {
+            WindowEvent::Focused(true) => {
+                let input = self.state.egui_input_mut();
+                input.focused = true;
+                input.events.push(egui::Event::WindowFocused(true));
+            }
+            // Every frame asks the window for both.
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded(false) => {}
+            _ => return self.state.on_window_event(&self.window, event),
+        }
+        egui_winit::EventResponse {
+            consumed: false,
+            repaint: true,
+        }
+    }
+
+    /// Find out what the bars of the system cover.
+    #[cfg(target_os = "ios")]
+    fn measure_edges(&self) {
+        let window = &self.window;
+        let (Ok(whole), Ok(free)) = (window.outer_position(), window.inner_position()) else {
+            return;
+        };
+        let (size, room) = (window.outer_size(), window.inner_size());
+        let scale = egui_winit::pixels_per_point(&self.ctx, window).max(0.001);
+        let points = |pixels: i32| (pixels as f32 / scale).ceil().clamp(0.0, 100.0) as i8;
+        let [left, top] = [free.x - whole.x, free.y - whole.y];
+        EDGES.set(egui::Margin {
+            left: points(left),
+            top: points(top),
+            right: points(size.width as i32 - room.width as i32 - left),
+            bottom: points(size.height as i32 - room.height as i32 - top),
+        });
     }
 
     /// A screen reader comes, wants something, or goes.
@@ -376,13 +469,15 @@ impl Shown {
         if self.painter.is_none() {
             return Ok(());
         }
+        #[cfg(target_os = "ios")]
+        self.measure_edges();
         egui_winit::update_viewport_info(&mut self.info, &self.ctx, &self.window, false);
         let new = self.state.take_egui_input(&self.window);
         self.input.append(new);
         // Up to Android 9, the window goes before the app hears of it. The size
         // of such a window is an error below zero, and would become a page
         // without an end, with every cover there is.
-        if i32::try_from(self.window.inner_size().width).is_err() {
+        if i32::try_from(self.size().width).is_err() {
             return Ok(());
         }
         let mut input = std::mem::take(&mut self.input);
@@ -446,7 +541,7 @@ impl Shown {
         self.pictures.append(output.textures_delta);
         // Neither a minimized window nor a hidden one has anything to show, but
         // their pictures have to come and go too.
-        self.frame.size = self.window.inner_size().into();
+        self.frame.size = self.size().into();
         self.frame.pixels_per_point = output.pixels_per_point;
         let has_room = !self.frame.size.contains(&0);
         if has_room {
@@ -496,7 +591,7 @@ impl Shown {
             Ok(painter) => self.painter = Some(painter),
             // The window of a phone may be about to go. The music goes on, and
             // the next window begins with this as well.
-            Err(error) if cfg!(target_os = "android") => {
+            Err(error) if cfg!(any(target_os = "android", target_os = "ios")) => {
                 log::warn!("nothing to draw on: {error:#}");
                 return Ok(());
             }
@@ -513,7 +608,7 @@ impl Shown {
     /// Whatever was only for the window goes with it, and with the painter all
     /// that the driver has for it. The system itself does the same with an app
     /// that it draws, ten seconds later.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     fn put_away(&mut self) {
         self.painter = None;
         self.frame = Frame::default();

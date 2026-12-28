@@ -1,0 +1,40 @@
+name: iOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # Later ones make apps that do not start on iOS 12.
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      # For now, a quick build counts more than the last bit of speed, and the
+      # log should name the places in the code.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v5
+      - run: ls -d /Applications/Xcode*; xcodebuild -version
+      - run: bash scripts/build-ios.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sonzeira-ios
+          path: dist/Sonzeira.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conferir
+          path: target/ios/*.txt
