@@ -6,12 +6,47 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
+use std::ffi::c_void;
 use std::fs::File;
 use std::path::PathBuf;
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
     fn NSSetUncaughtExceptionHandler(handler: Option<unsafe extern "C" fn(*mut AnyObject)>);
+}
+
+/// A part of a text, as the system wants to have it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Range {
+    location: isize,
+    length: isize,
+}
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontCreateForString(
+        font: *const c_void,
+        text: *const c_void,
+        part: Range,
+    ) -> *const c_void;
+}
+
+/// The system has this since iOS 13. `fontique` calls it for letters that the
+/// fonts of the app lack, and iOS 12 would end the app. The linker takes this one
+/// instead, which finds a font for the letters without looking at the language.
+///
+/// # Safety
+/// As for the function of the system with the same name.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn CTFontCreateForStringWithLanguage(
+    font: *const c_void,
+    text: *const c_void,
+    part: Range,
+    _language: *const c_void,
+) -> *const c_void {
+    // SAFETY: the caller promises the same for this one.
+    unsafe { CTFontCreateForString(font, text, part) }
 }
 
 /// Everything before the window opens.

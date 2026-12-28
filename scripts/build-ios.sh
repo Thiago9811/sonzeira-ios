@@ -43,6 +43,11 @@ if new="$(grep -vE "^($frameworks/($known)\.framework/[A-Za-z]+|/usr/lib/lib(Sys
 fi
 # Whatever the app expects from the system, to look up what is too new.
 nm -mu "$app/Sonzeira" > "$work/symbols.txt"
+# iOS 12 would end the app when it calls one of these.
+if grep -E '_(CTFontCreateForStringWithLanguage|objc_alloc_init|objc_opt_[a-z]+|__chkstk_darwin|os_sync_[a-z_]+)( |$)' "$work/symbols.txt"; then
+    echo "ERROR: these are newer than iOS 12"
+    exit 1
+fi
 vtool -show-build "$app/Sonzeira"
 
 # --- the app around it ---------------------------------------------------
