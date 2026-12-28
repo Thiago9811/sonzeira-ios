@@ -61,6 +61,14 @@ de tarefas ou ligue-o em Configurações → Personalização → Barra de taref
 **Linux e macOS:** devem funcionar [compilando](#compilar). O código passa no compilador
 para os dois, mas o app ainda não foi aberto neles.
 
+**iPad e iPhone com iOS 12 ou mais novo (teste):** o `Sonzeira.ipa` é feito pelo
+GitHub em **Actions → iOS → Artifacts**. Instale-o com o [Sideloadly](https://sideloadly.io)
+e o seu Apple ID. Com uma conta gratuita, o app para de abrir depois de 7 dias e precisa
+ser instalado de novo, por cima do anterior. Ainda não há controles na tela de bloqueio,
+e o app não atualiza a si mesmo. Se ele fechar sozinho, o motivo pode estar em
+`sonzeira.log` ou `sonzeira-anterior.log`, que o iTunes mostra em Compartilhamento de
+Arquivos.
+
 ### Atualizar
 
 O botão <kbd>⟳</kbd> no alto do Início procura uma versão nova. No computador ele
