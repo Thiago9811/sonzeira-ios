@@ -1,0 +1,293 @@
+//! Deezer public-API client (catalog metadata only).
+//!
+//! The start page has its charts and new albums from here, and a search when
+//! YouTube does not answer. Audio never comes from Deezer.
+//!
+//! Base URL: `https://api.deezer.com`
+
+use crate::models::*;
+use anyhow::{Context, Result};
+use smol_str::format_smolstr;
+use std::sync::Arc;
+
+pub const BASE: &str = "https://api.deezer.com";
+
+/// The longest page of a list. It takes hardly longer than a short one.
+const PAGE: &str = "100";
+
+/// Deezer sometimes labels a live recording only on its album. Keep the
+/// original spelling of the base title for matching another catalog entry.
+fn live_base(title: &str) -> Option<&str> {
+    for marker in ["ao vivo", "en vivo", "live", "unplugged"] {
+        for i in places(title, marker) {
+            let (before, after) = (&title[..i], &title[i + marker.len()..]);
+            if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
+                continue;
+            }
+            // Avoid interpreting a song like "Live Forever" as a version.
+            if marker == "live"
+                && i == 0
+                && !after.is_empty()
+                && ![" at ", " from ", " in ", " on "]
+                    .iter()
+                    .any(|words| places(after, words).next() == Some(0))
+            {
+                continue;
+            }
+            return Some(before.trim_end_matches([' ', '(', '[', '-', '–', '—']));
+        }
+    }
+    None
+}
+
+fn live_track_base(track: &SavedTrack) -> Option<&str> {
+    live_base(&track.title).or_else(|| live_base(&track.album).map(|_| track.title.as_str()))
+}
+
+/// Swap only alternate recordings of the same song. Moving every concert
+/// to the bottom of search would bury exact matches behind unrelated hits.
+fn prefer_studio_versions(tracks: &mut [Arc<SavedTrack>], query: &str) {
+    if live_base(query).is_some() {
+        return;
+    }
+    for i in 0..tracks.len() {
+        let Some(base) = live_track_base(&tracks[i]) else {
+            continue;
+        };
+        let same_song = |other: &Arc<SavedTrack>| {
+            other.artist_id == tracks[i].artist_id
+                && other.artist == tracks[i].artist
+                && other.title.eq_ignore_ascii_case(base)
+                && live_track_base(other).is_none()
+        };
+        if let Some(offset) = tracks[i + 1..].iter().position(same_song) {
+            tracks.swap(i, i + 1 + offset);
+        }
+    }
+}
+
+fn saved(tracks: DzList<DzTrack>) -> Vec<Arc<SavedTrack>> {
+    let tracks = tracks.data.into_iter().map(SavedTrack::from);
+    tracks.map(Arc::new).collect()
+}
+
+/// Thin wrapper around a shared [`reqwest::Client`].
+pub struct Deezer {
+    http: reqwest::Client,
+    base: Text,
+}
+
+impl Deezer {
+    pub fn new(http: reqwest::Client) -> Self {
+        let base = Text::new_static(BASE);
+        Self { http, base }
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        let url = format!("{}{path}", self.base);
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(25))
+            .query(query)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()?;
+        let val = resp
+            .json::<T>()
+            .await
+            .with_context(|| format!("decode {url}"))?;
+        Ok(val)
+    }
+
+    /// Songs and albums for a query string.
+    pub async fn search(&self, query: &str) -> Result<SearchResults> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let list = [("q", q), ("limit", PAGE)];
+        let (tracks, albums) = tokio::join!(
+            self.get_json::<DzList<DzTrack>>("/search/track", &list),
+            self.get_json::<DzList<DzAlbum>>("/search/album", &list),
+        );
+        // One missing list is no reason to hide the other.
+        let (tracks, albums) = match (tracks, albums) {
+            (Err(e), Err(_)) => return Err(e),
+            (tracks, albums) => (tracks.unwrap_or_default(), albums.unwrap_or_default()),
+        };
+        let mut tracks = saved(tracks);
+        prefer_studio_versions(&mut tracks, q);
+        let albums: Vec<_> = albums.data.into_iter().map(Card::from).collect();
+        let albums = (!albums.is_empty()).then(|| Shelf::of_cards("", Layout::Grid, albums));
+        Ok(SearchResults {
+            tracks,
+            albums: albums.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Top chart tracks (the "home / trending" feed).
+    pub async fn chart_tracks(&self) -> Result<Vec<Arc<SavedTrack>>> {
+        let chart: DzChart = self.get_json("/chart", &[("limit", "50")]).await?;
+        let mut tracks = saved(chart.tracks);
+        // The home feed is unnumbered. Preserve chart order within each
+        // group and keep every track accessible, including live releases.
+        tracks.sort_by_cached_key(|track| live_track_base(track).is_some());
+        Ok(tracks)
+    }
+
+    /// Top chart albums.
+    pub async fn chart_albums(&self) -> Result<Vec<Card>> {
+        let chart: DzChart = self.get_json("/chart", &[("limit", "24")]).await?;
+        Ok(chart.albums.data.into_iter().map(Card::from).collect())
+    }
+
+    /// Editorial "new releases" albums, falling back to chart albums (the
+    /// editorial endpoint is often empty for anonymous callers).
+    pub async fn new_releases(&self) -> Result<Vec<Card>> {
+        let list: DzList<DzAlbum> = self
+            .get_json("/editorial/0/releases", &[("limit", "24")])
+            .await
+            .unwrap_or_default();
+        if !list.data.is_empty() {
+            return Ok(list.data.into_iter().map(Card::from).collect());
+        }
+        // Fallback: top chart albums.
+        self.chart_albums().await
+    }
+
+    /// Full album with its track list.
+    pub async fn album(&self, id: u64) -> Result<Page> {
+        let mut a: DzAlbum = self.get_json(&format!("/album/{id}"), &[]).await?;
+        let mut tracks = a.tracks.take().unwrap_or_default().data;
+        // The album itself only comes with the first few.
+        let count = a.nb_tracks.unwrap_or_default();
+        if count > tracks.len() as u64 {
+            let list = [("limit", &*format_smolstr!("{count}"))];
+            let list = self.get_json(&format!("/album/{id}/tracks"), &list).await;
+            let list: DzList<DzTrack> = list.context("the whole album")?;
+            tracks = list.data;
+        }
+        let year = a.release_date.as_deref().and_then(|date| date.get(..4));
+        let year = Text::from(year.unwrap_or_default());
+        let (album_id, card) = (a.id, Card::from(a));
+        let track = |t: DzTrack| {
+            let alone = t.album.is_none();
+            let mut track = SavedTrack::from(t);
+            // The tracks of an album do not name it.
+            if alone {
+                track.album_id = album_id;
+                track.album.clone_from(&card.title);
+                track.cover.clone_from(&card.cover);
+            }
+            Arc::new(track)
+        };
+        let tracks: Vec<_> = tracks.into_iter().map(track).collect();
+        // The artist's page is on YouTube Music, which any of the songs finds.
+        let artist = tracks.first().map(|song| Link::Maker(Arc::clone(song)));
+        Ok(Page {
+            title: card.title,
+            subtitle: year,
+            picture: card.cover.map(|cover| (cover, Shape::Square)),
+            by: vec![(card.subtitle, artist)],
+            shelves: vec![Shelf::of_tracks("", tracks, Follow::Nothing)],
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn track(id: u64, artist: &str, title: &str) -> SavedTrack {
+        DzTrack {
+            id,
+            title: title.into(),
+            artist: Some(DzArtist {
+                name: artist.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn search_promotes_only_the_same_song_and_respects_explicit_live_queries() {
+        let mut tracks = [
+            track(1, "Artista", "Canção (Ao Vivo)"),
+            track(2, "Outro", "Canção"),
+            track(3, "Artista", "Outra faixa"),
+            track(4, "Artista", "Canção"),
+        ]
+        .map(Arc::new);
+        prefer_studio_versions(&mut tracks, "canção ao vivo");
+        assert_eq!(tracks[0].id, 1);
+        prefer_studio_versions(&mut tracks, "canção");
+        assert_eq!(tracks.map(|t| t.id), [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn recognizes_live_album_and_word_boundaries() {
+        let mut track = track(1, "Pearl Jam", "Alive");
+        assert!(live_track_base(&track).is_none());
+        assert!(live_base("Live Forever").is_none());
+        track.album = "Live at Wembley".into();
+        assert_eq!(live_track_base(&track), Some("Alive"));
+        assert_eq!(
+            live_base("Céu Azul Ao Vivo - Chegou Quem Faltava"),
+            Some("Céu Azul")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_album_comes_with_all_of_its_tracks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let tracks = |count: u64| -> Value {
+            let track = |id| json!({"id": id, "title": "Faixa"});
+            json!({"data": (1..=count).map(track).collect::<Vec<_>>()})
+        };
+        let answers = [
+            json!({"id": 7, "title": "Disco", "nb_tracks": 30, "tracks": tracks(25)}),
+            tracks(30),
+            json!({"id": 8, "title": "Compacto", "nb_tracks": 2, "tracks": tracks(2)}),
+        ];
+        let asked = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in answers.map(|answer| answer.to_string()) {
+                let (mut client, _) = server.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let len = client.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..len]);
+                asked.push(request.split(' ').nth(1).unwrap().to_owned());
+                let len = answer.len();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{answer}"
+                );
+                client.write_all(answer.as_bytes()).await.unwrap();
+            }
+            asked
+        });
+        let http = crate::http::client().unwrap();
+        let base = base.into();
+        let dz = Deezer { http, base };
+        let page = dz.album(7).await.unwrap();
+        let tracks = || page.shelves[0].tracks();
+        assert!(tracks().map(|track| track.id).eq(1..=30));
+        assert!(tracks().all(|track| track.album == "Disco"));
+        // Most albums need no second question.
+        assert_eq!(dz.album(8).await.unwrap().shelves[0].items.len(), 2);
+        let expected = ["/album/7", "/album/7/tracks?limit=30", "/album/8"];
+        assert_eq!(asked.await.unwrap(), expected);
+    }
+}

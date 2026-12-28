@@ -1,0 +1,178 @@
+[package]
+name = "esound-rs"
+version = "0.6.0"
+edition = "2024"
+description = "Music and podcast player for Android and desktop, in Rust and egui"
+license = "0BSD"
+# The app looks for updates in the releases there.
+repository = "https://github.com/Invalided33/sonzeira"
+publish = false
+
+# rlib for the desktop binary to link against; cdylib so cargo-apk2 can build
+# the Android shared library (NativeActivity entry point).
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+anyhow = "1.0.105"
+# Names the type of reqwest's chunks, which go into the GrowingBuffer uncopied.
+bytes = "1"
+directories = "6.0.0"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+egui = { version = "0.38.1", features = ["bytemuck"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+# `image` uses it for JPEG as well, but can only get RGB from it.
+zune-jpeg = "0.5"
+# Views the pixels as bytes, as eframe does.
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+log = "0.4.35"
+# Checks downloaded updates. rustls uses it already.
+ring = "0.17"
+# Unpacks them. reqwest uses it already, but only for what a server packs.
+brotli-decompressor = "6"
+# TLS is rustls with the ring provider (no cmake needed), configured in
+# src/http.rs. Without an explicit configuration, `reqwest::Client::new()` panics.
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "gzip", "brotli", "query", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Vendored libopus built by cmake-rs. Android uses the NDK toolchain
+# and Ninja. The desktop MSVC configuration is independent. Without its neural
+# networks, which are for speech over bad lines and need a file of weights.
+opus-head-sys = { version = "0.3", default-features = false, features = ["fast-math"] }
+# Every container, and every codec but Opus.
+symphonia = { version = "0.6", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "opt-simd", "pcm", "vorbis", "wav"] }
+# Bounded queue between the decoder and the real-time thread of the output.
+rtrb = "0.4"
+# Tracks are shared in memory. On the disk, each list has them as before.
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+# Short texts without memory of their own, and long ones that everybody shares.
+smol_str = { version = "0.3", features = ["serde"] }
+# Both come with other crates already. They know the listener's language, and
+# which letters are the same without accents.
+sys-locale = "0.3"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+url = "2.5.9"
+# HTTP/3 for networks that YouTube refuses over TCP (src/http3.rs).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1"
+# User-space WireGuard for networks that it refuses anyway (src/tunnel.rs).
+# boringtun speaks the protocol and smoltcp is the TCP/IP stack above it, so
+# there is no TUN device, root or VpnService involved.
+boringtun = { version = "0.7", default-features = false }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "proto-dns",
+    "socket-tcp", "socket-dns", "dns-max-server-count-2",
+    "assembler-max-segment-count-32",
+] }
+base64 = "0.23"
+
+# ---- Desktop-only: audio output, certificates checked by the system, env logger
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.18"
+rustls-platform-verifier = "0.7"
+# Without regular expressions, which only its filter could use.
+env_logger = { version = "0.11.13", default-features = false, features = ["auto-color", "humantime"] }
+
+# ---- On other computers, eframe opens the window and draws it with OpenGL.
+[target.'cfg(not(any(windows, target_os = "android")))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit", "clipboard", "glow", "links", "system_fonts", "wayland", "x11",
+] }
+
+# ---- The window on Windows and Android (src/window.rs). Accesskit and Android's
+#      NativeActivity exclude each other.
+[target.'cfg(any(windows, target_os = "android"))'.dependencies]
+egui_system_font_provider = { version = "0.38.1", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+# ---- Windows-only: Direct3D 11, and the icon in the notification area
+#      (src/tray.rs)
+[target.'cfg(windows)'.dependencies]
+egui-winit = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "links"] }
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
+] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# ---- Android-only: NativeActivity glue, Oboe for
+#      audio (no cpal).
+[target.'cfg(target_os = "android")'.dependencies]
+# Bundled Mozilla CA roots: avoids rustls-platform-verifier, which needs JNI/Java
+# classes a pure-NativeActivity APK doesn't ship.
+webpki-roots = "1"
+egui-winit = { version = "0.38.1", default-features = false, features = ["android-native-activity", "links"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+# Without regular expressions, like env_logger.
+android_logger = { version = "0.15", default-features = false }
+# Opens a large font of the system without reading all of it, as egui does.
+memmap2 = "0.9"
+# cpal crashes in NativeActivity on recent Android because it does JNI calls
+# expecting a full Java classloader context.
+# Oboe is Google's native C++ audio library and ships as a static lib with
+# precompiled bindings for aarch64/x86_64; the default feature set has no
+# JNI dependency at all, so it works fine from a plain NativeActivity.
+oboe = { version = "0.6", default-features = false }
+# JNI bindings used by `media_session.rs` to drive a MediaSession and a
+# MediaStyle notification (lock-screen / notification shade transport
+# controls). jni-min-helper ships a prebuilt DEX that subclasses
+# BroadcastReceiver so notification action buttons can call back into Rust
+# without us having to compile and sign a Java helper.
+jni = "0.22"
+jni-min-helper = "0.4"
+ndk-context = "0.1"
+
+# cargo-apk2 packaging metadata. Unlike cargo-apk, it compiles the classes in
+# `java/` into the APK.
+[package.metadata.android]
+# What the app is to Android is in `AndroidManifest.xml`. cargo-apk2 takes this
+# copy of it, where `scripts/build-android.sh` has filled in the versions.
+manifest_override = "target/AndroidManifest.xml"
+# arm64-v8a for every modern phone, x86_64 so the app also runs natively on
+# standard Android Studio emulators (which otherwise fall back to the SDK's
+# ARM-on-x86 binary translator, whose JNI handling panics inside the
+# android-activity glue).
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+strip = "strip"
+java_sources = "java"
+resources = "res"
+include_cplusplus_shared = true
+
+# min 26 (Android 8.0): required by AAudio, which Oboe uses.
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+# The key that signs the app is not part of the repository. See
+# `scripts/build-android.sh`.
+
+[profile.release]
+opt-level = 3
+# `fat` LTO + a single codegen unit let rustc inline across the crate
+# graph; pays off on hot paths that cross crate boundaries (serde +
+# futures combinators on the fetch path, symphonia inside the
+# decoder). Build time roughly triples vs `thin`, which we accept on
+# release-only.
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# Packs what the tests of the updater fetch. reqwest brings it along.
+brotli = "9"
+# For `benches/micro.rs`.
+criterion = { version = "0.8", default-features = false, features = ["plotters", "cargo_bench_support"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+# Certificate for the local server in the HTTP/3 tests.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+[[bench]]
+name = "micro"
+harness = false
